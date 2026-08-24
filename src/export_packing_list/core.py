@@ -1,3 +1,4 @@
+import json
 import re
 
 from plugin import InvenTreePlugin
@@ -70,6 +71,7 @@ class ExportPackingList(InvenTreePlugin, DataExportMixin):
         headers["stock_item_packaging"] = "Condition/Packaging"
         headers["assembly_risk"] = "Assembly Risk"
         headers["assembly_risk_notes"] = "Assembly Risk Notes"
+        headers["assembly_risk_debug"] = "Assembly Risk Debug"
         headers["notes"] = "Notes"
         headers["part_description"] = "Part Description"
 
@@ -112,7 +114,7 @@ class ExportPackingList(InvenTreePlugin, DataExportMixin):
     def get_parameter_value(self, build_item, category):
         part = build_item.stock_item.part
         if not part:
-            return "", ""
+            return "", "", ""
 
         part_data = part.report_context()
         parameters = part_data["parameters"]
@@ -184,18 +186,24 @@ class ExportPackingList(InvenTreePlugin, DataExportMixin):
     def _format_assembly_risk(result):
         """Convert Assembly Risk service output into packing-list columns."""
         if not result:
-            return "", ""
+            return "", "", ""
 
         label = str(result.get("risk") or "").strip()
         message = str(result.get("message") or "").strip()
 
-        # Include the severity in the concise column when useful, while keeping
-        # the longer manufacturing instruction in its own notes column.
         severity = str(result.get("severity") or "").strip().upper()
         if label and severity and severity not in ("OK", "NORMAL"):
             label = f"{severity}: {label}"
 
-        return label, message
+        debug = result.get("debug") or {}
+        debug_text = json.dumps(
+            debug,
+            default=str,
+            sort_keys=True,
+            separators=(",", ":"),
+        )
+
+        return label, message, debug_text
 
     def get_assembly_risk(self, build_item):
         """Return Assembly Risk for this exact Build Order / StockItem pair.
@@ -210,26 +218,26 @@ class ExportPackingList(InvenTreePlugin, DataExportMixin):
         try:
             risk_plugin = registry.get_plugin("assembly-risk")
             if risk_plugin is None:
-                return "", ""
+                return "", "", ""
 
             risk_function = getattr(
                 risk_plugin, "assembly_risk_for_stock_item", None
             )
             if not callable(risk_function):
-                return "", ""
+                return "", "", ""
 
             build_line = getattr(build_item, "build_line", None)
             build_id = getattr(build_line, "build_id", None)
             stock_item_id = getattr(build_item, "stock_item_id", None)
 
             if not build_id or not stock_item_id:
-                return "", ""
+                return "", "", ""
 
             result = risk_function(build_id, stock_item_id)
             return self._format_assembly_risk(result)
         except Exception:
             # Assembly Risk must never prevent a packing list from exporting.
-            return "", ""
+            return "", "", ""
 
     def process_build_row(self, build_item, **kwargs) -> list:
         """Process a single Build allocation row.
@@ -244,6 +252,7 @@ class ExportPackingList(InvenTreePlugin, DataExportMixin):
         # Always initialize plugin-added fields so every exported row is consistent.
         row["assembly_risk"] = ""
         row["assembly_risk_notes"] = ""
+        row["assembly_risk_debug"] = ""
 
         try:
             # pre-processing steps to pull unit price, part category, part params,
@@ -288,9 +297,14 @@ class ExportPackingList(InvenTreePlugin, DataExportMixin):
             row["box"] = ""
             row["stock_item_packaging"] = stock_item.packaging or ""
 
-            assembly_risk, assembly_risk_notes = self.get_assembly_risk(build_item)
+            (
+                assembly_risk,
+                assembly_risk_notes,
+                assembly_risk_debug,
+            ) = self.get_assembly_risk(build_item)
             row["assembly_risk"] = assembly_risk
             row["assembly_risk_notes"] = assembly_risk_notes
+            row["assembly_risk_debug"] = assembly_risk_debug
 
             # Preserve the original packing-list "expensive part" note behavior.
             if price and hasattr(price, "amount"):
