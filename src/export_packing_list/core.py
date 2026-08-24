@@ -2,6 +2,7 @@ import re
 
 from plugin import InvenTreePlugin
 from plugin.mixins import DataExportMixin
+from plugin.registry import registry
 from rest_framework import serializers
 
 from . import PLUGIN_VERSION
@@ -26,12 +27,11 @@ class ExportPackingList(InvenTreePlugin, DataExportMixin):
     SLUG = "export-packing-list"
     DESCRIPTION = "Plugin designed to add additional exported data for InvenTree BOs"
     VERSION = PLUGIN_VERSION
-    MIN_VERSION = '0.15.0'
+    MIN_VERSION = "0.15.0"
 
     # Additional project information
     AUTHOR = "Hannah Hepburn"
     LICENSE = "MIT"
-
     ExportOptionsSerializer = BuildOrderExporterOptionsSerializer
 
     # Only display export option when downloading from 'allocated stock' tab
@@ -39,16 +39,15 @@ class ExportPackingList(InvenTreePlugin, DataExportMixin):
         from build.models import BuildItem
 
         return issubclass(model_class, BuildItem)
-    
+
     # Override to generate a custom filename upon exporting
     def generate_filename(self, model_class, export_format: str) -> str:
         build_name = model_class.__name__
-
         return f"{build_name}-packinglist.{export_format}"
-    
+
     def get_export_formats(self):
-        return ['csv', 'xlsx']
-    
+        return ["csv", "xlsx"]
+
     def update_headers(self, headers, context, **kwargs):
         """Update headers for the packing list export."""
         export_extra_headers = context.get("export_extra_headers", True)
@@ -69,6 +68,8 @@ class ExportPackingList(InvenTreePlugin, DataExportMixin):
         headers["batch_code"] = "PV IPN"
         headers["box"] = "Box"
         headers["stock_item_packaging"] = "Condition/Packaging"
+        headers["assembly_risk"] = "Assembly Risk"
+        headers["assembly_risk_notes"] = "Assembly Risk Notes"
         headers["notes"] = "Notes"
         headers["part_description"] = "Part Description"
 
@@ -94,13 +95,8 @@ class ExportPackingList(InvenTreePlugin, DataExportMixin):
     ):
         # Export build data from the queryset.
         self.serializer_class = serializer_class
-
         # Pre-fetch related data to reduce database queries
         queryset = self.prefetch_queryset(queryset)
-
-        # first_item = queryset.first()
-        # if first_item and first_item.build and first_item.build.part:
-        #     self.generate_filename(first_item.build.part.name)
 
         self.build_data = []
 
@@ -119,37 +115,42 @@ class ExportPackingList(InvenTreePlugin, DataExportMixin):
             return "", ""
 
         part_data = part.report_context()
-        parameters = part_data['parameters']
+        parameters = part_data["parameters"]
 
         # Initialize default values
         value_str = ""
         is_pf = ""
 
         # 1. Handle component values based on Category
-        if category == 'Capacitors' and 'Capacitance' in parameters:
-            value_str = parameters['Capacitance']
-        elif category == 'Resistors' and 'Resistance' in parameters:
-            value_str = parameters['Resistance']
-        elif category == 'Inductors' and 'Inductance' in parameters:
-            value_str = parameters['Inductance']
+        if category == "Capacitors" and "Capacitance" in parameters:
+            value_str = parameters["Capacitance"]
+        elif category == "Resistors" and "Resistance" in parameters:
+            value_str = parameters["Resistance"]
+        elif category == "Inductors" and "Inductance" in parameters:
+            value_str = parameters["Inductance"]
 
         # 2. Handle Press Fit parameter (can apply to Connectors or any other category)
-        if 'Press Fit' in parameters:
-            is_pf = parameters['Press Fit']
+        if "Press Fit" in parameters:
+            is_pf = parameters["Press Fit"]
 
         return value_str, is_pf
 
     def _parse_numeric_value(self, val_str: str) -> float:
-        """Helper function to turn component SI strings (e.g. '10k', '100nF') into float numbers for sorting."""
+        """Turn component SI strings (e.g. '10k', '100nF') into floats for sorting."""
         if not val_str:
             return 0.0
 
         multipliers = {
-            "p": 1e-12, "n": 1e-9, "u": 1e-6, "µ": 1e-6,
-            "m": 1e-3, "k": 1e3, "M": 1e6, "G": 1e9,
+            "p": 1e-12,
+            "n": 1e-9,
+            "u": 1e-6,
+            "µ": 1e-6,
+            "m": 1e-3,
+            "k": 1e3,
+            "M": 1e6,
+            "G": 1e9,
         }
 
-        # Use regex to isolate different parameter values
         match = re.search(r"([0-9.]+)\s*([pnumµkMG])?", str(val_str))
         if match:
             number = float(match.group(1))
@@ -158,30 +159,78 @@ class ExportPackingList(InvenTreePlugin, DataExportMixin):
         return 0.0
 
     def _get_sort_key(self, row: dict) -> tuple:
-        """Returns a comparison tuple based on specified priority sorting rules."""
+        """Return a comparison tuple based on specified priority sorting rules."""
         loc = (row.get("stock_location") or "").lower()
         pf = (row.get("PF") or "").lower()
         parent_cat = (row.get("parent_category") or "").lower()
         cat = (row.get("part_category") or "").lower()
         pkg = (row.get("stock_item_packaging") or "").lower()
         part_name = (row.get("part_name") or "").lower()
-        parameter_val = (row.get("parameter_value") or 0.0)
+        parameter_val = row.get("parameter_value") or 0.0
 
-        if (pf == "true" or pf == "True"):
+        if pf in ("true", "True"):
             pf = 0
         else:
             pf = 1
 
         is_passive_component = parent_cat == "passives"
-
         if is_passive_component:
-            # Type 0: Passive group branch
             parsed_val = self._parse_numeric_value(parameter_val)
             return (loc, pf, 0, cat, pkg, parsed_val, "")
-        else:
-            # Type 1: Standard part branch
-            return (loc, pf, 1, "", "", 0.0, part_name)
-        
+
+        return (loc, pf, 1, "", "", 0.0, part_name)
+
+    @staticmethod
+    def _format_assembly_risk(result):
+        """Convert Assembly Risk service output into packing-list columns."""
+        if not result:
+            return "", ""
+
+        label = str(result.get("risk") or "").strip()
+        message = str(result.get("message") or "").strip()
+
+        # Include the severity in the concise column when useful, while keeping
+        # the longer manufacturing instruction in its own notes column.
+        severity = str(result.get("severity") or "").strip().upper()
+        if label and severity and severity not in ("OK", "NORMAL"):
+            label = f"{severity}: {label}"
+
+        return label, message
+
+    def get_assembly_risk(self, build_item):
+        """Return Assembly Risk for this exact Build Order / StockItem pair.
+
+        Assembly Risk remains the single source of truth. This exporter asks the
+        active Assembly Risk plugin for the result rather than reproducing the
+        Production Demand Snapshot locally.
+
+        If Assembly Risk is not installed, disabled, too old, or encounters an
+        error, return blank fields so packing-list export itself remains usable.
+        """
+        try:
+            risk_plugin = registry.get_plugin("assembly-risk")
+            if risk_plugin is None:
+                return "", ""
+
+            risk_function = getattr(
+                risk_plugin, "assembly_risk_for_stock_item", None
+            )
+            if not callable(risk_function):
+                return "", ""
+
+            build_line = getattr(build_item, "build_line", None)
+            build_id = getattr(build_line, "build_id", None)
+            stock_item_id = getattr(build_item, "stock_item_id", None)
+
+            if not build_id or not stock_item_id:
+                return "", ""
+
+            result = risk_function(build_id, stock_item_id)
+            return self._format_assembly_risk(result)
+        except Exception:
+            # Assembly Risk must never prevent a packing list from exporting.
+            return "", ""
+
     def process_build_row(self, build_item, **kwargs) -> list:
         """Process a single Build allocation row.
 
@@ -192,23 +241,34 @@ class ExportPackingList(InvenTreePlugin, DataExportMixin):
         # serialize row data for export
         row = self.serializer_class(build_item, exporting=True).data
 
+        # Always initialize plugin-added fields so every exported row is consistent.
+        row["assembly_risk"] = ""
+        row["assembly_risk_notes"] = ""
+
         try:
-            # pre-processing steps to pull unit price, part category, part params, and BOM part name
+            # pre-processing steps to pull unit price, part category, part params,
+            # BOM part name, and Assembly Risk
             stock_item = build_item.stock_item
             price = stock_item.purchase_price
             category = stock_item.part.category if stock_item and stock_item.part else None
             category_name = category.name if category else ""
-            parent_category_name = category.parent.name if category and category.parent else ""
+            parent_category_name = (
+                category.parent.name if category and category.parent else ""
+            )
 
-            parameter_value, press_fit_status = self.get_parameter_value(build_item, category.name)
+            parameter_value, press_fit_status = self.get_parameter_value(
+                build_item, category_name
+            )
             bom_part_name = build_item.bom_item.sub_part.name.removesuffix("-PV")
 
-            # There are setup and overages that may be applied to builds, deviating build required quantity from BOM quantity
-            # To get true net required quantity for production, multiply BOM quantity with build quantity
+            # There are setup and overages that may be applied to builds, deviating
+            # build required quantity from BOM quantity. To get true net required
+            # quantity for production, multiply BOM quantity with build quantity.
             req_quantity = build_item.build.quantity * build_item.bom_item.quantity
             row["required_quantity"] = req_quantity
 
-            # in instances where a stock item doesn't have an associated supplier part (i.e. no SKU)
+            # In instances where a stock item doesn't have an associated supplier
+            # part (i.e. no SKU), fall back to the BOM part name.
             if build_item.stock_item.supplier_part:
                 row["package_part_name"] = build_item.stock_item.supplier_part.SKU
             else:
@@ -217,31 +277,44 @@ class ExportPackingList(InvenTreePlugin, DataExportMixin):
             row["part_name"] = bom_part_name
             row["parameter_value"] = parameter_value
             row["PF"] = press_fit_status
-            row["stock_location"] = stock_item.location.name if stock_item and stock_item.location else ""
+            row["stock_location"] = (
+                stock_item.location.name if stock_item and stock_item.location else ""
+            )
             row["part_category"] = category_name
-            row["parent_category"] = parent_category_name  # Used for sorting internal logic
+            row["parent_category"] = parent_category_name  # Used for sorting only
             row["stock_item_quantity"] = stock_item.quantity
             row["unit_price"] = price
             row["batch_code"] = stock_item.batch
             row["box"] = ""
             row["stock_item_packaging"] = stock_item.packaging or ""
 
-            # For passives: unit price above $1
-            # All other parts: unit price above $10
+            assembly_risk, assembly_risk_notes = self.get_assembly_risk(build_item)
+            row["assembly_risk"] = assembly_risk
+            row["assembly_risk_notes"] = assembly_risk_notes
 
+            # Preserve the original packing-list "expensive part" note behavior.
             if price and hasattr(price, "amount"):
                 unit_price = price.amount
-                if(unit_price > 10):
+                if unit_price > 10:
                     row["notes"] = "EXPENSIVE PART"
-                elif(unit_price > 1 and category.parent.name == "Passives"):
+                elif (
+                    unit_price > 1
+                    and category
+                    and category.parent
+                    and category.parent.name == "Passives"
+                ):
                     row["notes"] = "PASSIVE EXPENSIVE PART"
+                else:
+                    row["notes"] = ""
             else:
                 row["notes"] = ""
-                
-            row["part_description"] = build_item.build_line.bom_item.sub_part.description
-        except ValueError as e:
+
+            row["part_description"] = (
+                build_item.build_line.bom_item.sub_part.description
+            )
+        except (AttributeError, TypeError, ValueError) as e:
             row["part_name"] = "ERROR - could not pull data"
             row["parameter_value"] = str(e)
             row["parent_category"] = ""
-        
+
         self.build_data.append(row)
