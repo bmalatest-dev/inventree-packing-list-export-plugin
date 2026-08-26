@@ -10,14 +10,18 @@ from . import PLUGIN_VERSION
 from .scope import (
     SCOPE_ALL,
     SCOPE_CURRENT,
-    SCOPE_SELECTED,
-    included_build_ids_for_scope,
+    SCOPE_PROJECT,
+    determine_scope,
     scope_label,
 )
 
 
 class BuildOrderExporterOptionsSerializer(serializers.Serializer):
-    """Custom export options for the Build exporter plugin."""
+    """Custom export options for the Build exporter plugin.
+
+    Only Boolean fields are used here because this is the field type confirmed
+    to render correctly in the current InvenTree export dialog.
+    """
 
     export_extra_headers = serializers.BooleanField(
         default=False,
@@ -25,87 +29,29 @@ class BuildOrderExporterOptionsSerializer(serializers.Serializer):
         help_text="Include all data from standard allocation export in addition to packing list",
     )
 
-    assembly_risk_scope = serializers.ChoiceField(
-        default=SCOPE_CURRENT,
-        label="Assembly Risk Scope",
+    export_same_project_builds = serializers.BooleanField(
+        default=False,
+        label="Assembly Risk - Same Project Code Builds",
         help_text=(
-            "Choose which Production Build Orders contribute future demand to "
-            "Assembly Risk. The Build Order being exported is always included."
-        ),
-        choices=(
-            (SCOPE_CURRENT, "Current Build Only"),
-            (SCOPE_SELECTED, "Selected Production Builds"),
-            (SCOPE_ALL, "All Production Builds"),
+            "Calculate Assembly Risk using the current Build Order plus all other "
+            "Production Build Orders with the same Project Code. If the current "
+            "Build Order has no Project Code, only the current Build Order is used."
         ),
     )
 
-    assembly_risk_builds = serializers.MultipleChoiceField(
-        required=False,
-        allow_empty=True,
-        choices=(),
-        label="Related Production Builds",
+    export_all_production_builds = serializers.BooleanField(
+        default=False,
+        label="Assembly Risk - All Production Builds",
         help_text=(
-            "Used when Assembly Risk Scope is 'Selected Production Builds'. "
-            "Choose any other Production BOs which should share component demand "
-            "with this packing list. The current BO is added automatically."
+            "Calculate Assembly Risk against every Production Build Order. "
+            "This overrides the Same Project Code Builds option."
         ),
     )
-
-    def __init__(self, *args, **kwargs):
-        """Populate the related-build selector whenever InvenTree creates the form.
-
-        Putting this logic in the serializer itself avoids relying on an optional
-        plugin callback to populate the export form.
-        """
-        super().__init__(*args, **kwargs)
-
-        choices = []
-
-        try:
-            from build.models import Build
-            from build.status_codes import BuildStatus
-
-            production_status = getattr(
-                BuildStatus.PRODUCTION, "value", BuildStatus.PRODUCTION
-            )
-
-            if isinstance(production_status, (tuple, list)):
-                production_status = production_status[0]
-
-            builds = (
-                Build.objects.filter(status=int(production_status))
-                .select_related("part")
-                .order_by("reference")
-            )
-
-            for build in builds:
-                part = getattr(build, "part", None)
-
-                part_name = (
-                    getattr(part, "IPN", None)
-                    or getattr(part, "name", None)
-                    or ""
-                )
-
-                label = str(build.reference)
-
-                if part_name:
-                    label = f"{label} — {part_name}"
-
-                choices.append((str(build.pk), label))
-
-        except Exception:
-            # The export form must remain usable if the Build query cannot be
-            # populated for any reason. The selector will simply be empty.
-            choices = []
-
-        self.fields["assembly_risk_builds"].choices = choices
 
 
 class ExportPackingList(InvenTreePlugin, DataExportMixin):
     """ExportPackingList - custom InvenTree plugin."""
 
-    # Plugin metadata
     TITLE = "Export Packing List"
     NAME = "ExportPackingList"
     SLUG = "export-packing-list"
@@ -113,19 +59,16 @@ class ExportPackingList(InvenTreePlugin, DataExportMixin):
     VERSION = PLUGIN_VERSION
     MIN_VERSION = "0.15.0"
 
-    # Additional project information
     AUTHOR = "Per Vices Corporation"
     LICENSE = "MIT"
 
     ExportOptionsSerializer = BuildOrderExporterOptionsSerializer
 
-    # Only display export option when downloading from 'allocated stock' tab
     def supports_export(self, model_class: type, user, *args, **kwargs) -> bool:
         from build.models import BuildItem
 
         return issubclass(model_class, BuildItem)
 
-    # Override to generate a custom filename upon exporting
     def generate_filename(self, model_class, export_format: str) -> str:
         build_name = model_class.__name__
         return f"{build_name}-packinglist.{export_format}"
@@ -137,7 +80,6 @@ class ExportPackingList(InvenTreePlugin, DataExportMixin):
         """Update headers for the packing list export."""
         export_extra_headers = context.get("export_extra_headers", True)
 
-        # Remove data from the headers
         if not export_extra_headers:
             headers.clear()
 
@@ -164,7 +106,6 @@ class ExportPackingList(InvenTreePlugin, DataExportMixin):
         return headers
 
     def prefetch_queryset(self, queryset):
-        """Perform pre-fetch on the provided queryset."""
         queryset = queryset.prefetch_related(
             "build_line__build",
             "build_line__bom_item",
@@ -181,29 +122,20 @@ class ExportPackingList(InvenTreePlugin, DataExportMixin):
     def export_data(
         self, queryset, serializer_class, headers, context, output, **kwargs
     ):
-        """Export build data from the queryset."""
         self.serializer_class = serializer_class
 
-        # Store the selected Assembly Risk scope once for this export.
-        self.assembly_risk_scope = context.get(
-            "assembly_risk_scope",
-            SCOPE_CURRENT,
+        self.assembly_risk_scope = determine_scope(
+            all_production=context.get("export_all_production_builds", False),
+            same_project=context.get("export_same_project_builds", False),
         )
-        self.assembly_risk_selected_build_ids = context.get(
-            "assembly_risk_builds",
-            [],
-        ) or []
 
-        # Pre-fetch related data to reduce database queries
         queryset = self.prefetch_queryset(queryset)
 
         self.build_data = []
 
-        # Run through each item in the queryset
         for build_item in queryset:
             self.process_build_row(build_item, **kwargs)
 
-        # Apply multi-condition sorting
         self.build_data.sort(key=self._get_sort_key)
 
         return self.build_data
@@ -217,11 +149,9 @@ class ExportPackingList(InvenTreePlugin, DataExportMixin):
         part_data = part.report_context()
         parameters = part_data["parameters"]
 
-        # Initialize default values
         value_str = ""
         is_pf = ""
 
-        # 1. Handle component values based on Category
         if category == "Capacitors" and "Capacitance" in parameters:
             value_str = parameters["Capacitance"]
         elif category == "Resistors" and "Resistance" in parameters:
@@ -229,14 +159,12 @@ class ExportPackingList(InvenTreePlugin, DataExportMixin):
         elif category == "Inductors" and "Inductance" in parameters:
             value_str = parameters["Inductance"]
 
-        # 2. Handle Press Fit parameter
         if "Press Fit" in parameters:
             is_pf = parameters["Press Fit"]
 
         return value_str, is_pf
 
     def _parse_numeric_value(self, val_str: str) -> float:
-        """Turn component SI strings (e.g. '10k', '100nF') into floats for sorting."""
         if not val_str:
             return 0.0
 
@@ -261,7 +189,6 @@ class ExportPackingList(InvenTreePlugin, DataExportMixin):
         return 0.0
 
     def _get_sort_key(self, row: dict) -> tuple:
-        """Return a comparison tuple based on specified priority sorting rules."""
         loc = (row.get("stock_location") or "").lower()
         pf = (row.get("PF") or "").lower()
         parent_cat = (row.get("parent_category") or "").lower()
@@ -283,15 +210,76 @@ class ExportPackingList(InvenTreePlugin, DataExportMixin):
 
         return (loc, pf, 1, "", "", 0.0, part_name)
 
+    def _production_status_value(self):
+        """Return the current InvenTree Production Build status value."""
+        try:
+            from build.status_codes import BuildStatus
+
+            value = getattr(BuildStatus.PRODUCTION, "value", BuildStatus.PRODUCTION)
+
+            if isinstance(value, (tuple, list)):
+                value = value[0]
+
+            return int(value)
+
+        except Exception:
+            # Compatibility fallback used by other local plugins.
+            return 20
+
+    def _included_build_ids(self, current_build):
+        """Return explicit Build IDs for the selected packing-list risk scope.
+
+        None means all Production BOs and is passed straight through to
+        Assembly Risk v0.5.5.
+
+        Existing allocations to BOs outside the returned demand scope still
+        remain unavailable because Assembly Risk handles physical allocations
+        globally.
+        """
+        scope = getattr(self, "assembly_risk_scope", SCOPE_CURRENT)
+
+        if scope == SCOPE_ALL:
+            return None
+
+        current_id = getattr(current_build, "pk", None)
+
+        if not current_id:
+            return ()
+
+        if scope != SCOPE_PROJECT:
+            return (int(current_id),)
+
+        project_code_id = getattr(current_build, "project_code_id", None)
+
+        # A project-group export without a Project Code safely falls back to
+        # the current BO rather than silently including unrelated Production BOs.
+        if not project_code_id:
+            return (int(current_id),)
+
+        try:
+            from build.models import Build
+
+            ids = list(
+                Build.objects.filter(
+                    status=self._production_status_value(),
+                    project_code_id=project_code_id,
+                ).values_list("pk", flat=True)
+            )
+
+            ids.append(int(current_id))
+            return tuple(sorted(set(int(value) for value in ids)))
+
+        except Exception:
+            return (int(current_id),)
+
     @staticmethod
     def _format_assembly_risk(result):
         """Convert Assembly Risk service output into packing-list columns."""
         if not result:
-            return "", "", "", "", ""
+            return "", "", "", ""
 
         label = str(result.get("risk") or "").strip()
         message = str(result.get("message") or "").strip()
-
         severity = str(result.get("severity") or "").strip().upper()
 
         if label and severity and severity not in ("OK", "NORMAL"):
@@ -299,11 +287,6 @@ class ExportPackingList(InvenTreePlugin, DataExportMixin):
 
         scope = result.get("scope") or {}
         included_refs = scope.get("included_build_refs") or []
-
-        if scope.get("mode") == "all_production":
-            result_scope = "All Production Builds"
-        else:
-            result_scope = "Selected Production Builds"
 
         debug = result.get("debug") or {}
         debug_text = json.dumps(
@@ -316,25 +299,25 @@ class ExportPackingList(InvenTreePlugin, DataExportMixin):
         return (
             label,
             message,
-            result_scope,
             ", ".join(str(ref) for ref in included_refs),
             debug_text,
         )
 
     def get_assembly_risk(self, build_item):
-        """Return Assembly Risk for this Build Order / StockItem pair.
+        """Return Assembly Risk for this BO / StockItem pair."""
+        selected_scope = getattr(self, "assembly_risk_scope", SCOPE_CURRENT)
 
-        Assembly Risk remains the single source of truth. This exporter supplies
-        only the set of Build Orders which should contribute future Production
-        demand.
-
-        Assembly Risk v0.5.5 or newer is required for an explicit scope.
-        """
         try:
             risk_plugin = registry.get_plugin("assembly-risk")
 
             if risk_plugin is None:
-                return "", "", "", "", ""
+                return (
+                    "",
+                    "",
+                    scope_label(selected_scope),
+                    "",
+                    "",
+                )
 
             risk_function = getattr(
                 risk_plugin,
@@ -343,30 +326,29 @@ class ExportPackingList(InvenTreePlugin, DataExportMixin):
             )
 
             if not callable(risk_function):
-                return "", "", "", "", ""
+                return (
+                    "",
+                    "",
+                    scope_label(selected_scope),
+                    "",
+                    "",
+                )
 
             build_line = getattr(build_item, "build_line", None)
+            build = getattr(build_line, "build", None)
             build_id = getattr(build_line, "build_id", None)
             stock_item_id = getattr(build_item, "stock_item_id", None)
 
             if not build_id or not stock_item_id:
-                return "", "", "", "", ""
+                return (
+                    "",
+                    "",
+                    scope_label(selected_scope),
+                    "",
+                    "",
+                )
 
-            selected_scope = getattr(
-                self,
-                "assembly_risk_scope",
-                SCOPE_CURRENT,
-            )
-
-            included_build_ids = included_build_ids_for_scope(
-                build_id,
-                selected_scope,
-                getattr(
-                    self,
-                    "assembly_risk_selected_build_ids",
-                    (),
-                ),
-            )
+            included_build_ids = self._included_build_ids(build)
 
             try:
                 result = risk_function(
@@ -374,54 +356,52 @@ class ExportPackingList(InvenTreePlugin, DataExportMixin):
                     stock_item_id,
                     included_build_ids=included_build_ids,
                 )
+
             except TypeError as exc:
-                # Make an API-version problem visible in the export rather than
-                # silently making the risk fields disappear.
                 if "included_build_ids" in str(exc):
                     return (
                         "ERROR: Assembly Risk API too old",
-                        "Scoped packing-list calculations require Assembly Risk v0.5.5 or newer.",
+                        "Project-scoped packing lists require Assembly Risk v0.5.5 or newer.",
                         scope_label(selected_scope),
                         "",
                         "",
                     )
                 raise
 
-            formatted = list(self._format_assembly_risk(result))
+            label, message, included_refs, debug_text = self._format_assembly_risk(
+                result
+            )
 
-            # Assembly Risk represents both Current Only and Selected Builds as
-            # an explicit selected-build scope. Display the actual user choice.
-            formatted[2] = scope_label(selected_scope)
+            # Make a missing Project Code explicit in the output.
+            display_scope = scope_label(selected_scope)
 
-            return tuple(formatted)
+            if (
+                selected_scope == SCOPE_PROJECT
+                and build is not None
+                and not getattr(build, "project_code_id", None)
+            ):
+                display_scope += " (No Project Code - Current Build Only)"
+
+            return (
+                label,
+                message,
+                display_scope,
+                included_refs,
+                debug_text,
+            )
 
         except Exception as exc:
-            # Assembly Risk must never prevent a packing list from exporting,
-            # but expose enough information to diagnose a local test failure.
             return (
                 "ERROR: Assembly Risk unavailable",
                 str(exc),
-                scope_label(
-                    getattr(
-                        self,
-                        "assembly_risk_scope",
-                        SCOPE_CURRENT,
-                    )
-                ),
+                scope_label(selected_scope),
                 "",
                 "",
             )
 
     def process_build_row(self, build_item, **kwargs) -> list:
-        """Process a single Build allocation row.
-
-        Arguments:
-            build_item: The BuildItem object to process
-        """
-        # serialize row data for export
         row = self.serializer_class(build_item, exporting=True).data
 
-        # Always initialize plugin-added fields so every exported row is consistent.
         row["assembly_risk"] = ""
         row["assembly_risk_notes"] = ""
         row["assembly_risk_scope"] = ""
@@ -429,8 +409,6 @@ class ExportPackingList(InvenTreePlugin, DataExportMixin):
         row["assembly_risk_debug"] = ""
 
         try:
-            # pre-processing steps to pull unit price, part category, part params,
-            # BOM part name, and Assembly Risk
             stock_item = build_item.stock_item
             price = stock_item.purchase_price
             category = stock_item.part.category if stock_item and stock_item.part else None
@@ -446,15 +424,10 @@ class ExportPackingList(InvenTreePlugin, DataExportMixin):
 
             bom_part_name = build_item.bom_item.sub_part.name.removesuffix("-PV")
 
-            # There are setup and overages that may be applied to builds, deviating
-            # build required quantity from BOM quantity. To get true net required
-            # quantity for production, multiply BOM quantity with build quantity.
             req_quantity = build_item.build.quantity * build_item.bom_item.quantity
 
             row["required_quantity"] = req_quantity
 
-            # In instances where a stock item doesn't have an associated supplier
-            # part (i.e. no SKU), fall back to the BOM part name.
             if build_item.stock_item.supplier_part:
                 row["package_part_name"] = build_item.stock_item.supplier_part.SKU
             else:
@@ -467,7 +440,7 @@ class ExportPackingList(InvenTreePlugin, DataExportMixin):
                 stock_item.location.name if stock_item and stock_item.location else ""
             )
             row["part_category"] = category_name
-            row["parent_category"] = parent_category_name  # Used for sorting only
+            row["parent_category"] = parent_category_name
             row["stock_item_quantity"] = stock_item.quantity
             row["unit_price"] = price
             row["batch_code"] = stock_item.batch
@@ -488,7 +461,6 @@ class ExportPackingList(InvenTreePlugin, DataExportMixin):
             row["assembly_risk_builds"] = assembly_risk_builds
             row["assembly_risk_debug"] = assembly_risk_debug
 
-            # Preserve the original packing-list "expensive part" note behavior.
             if price and hasattr(price, "amount"):
                 unit_price = price.amount
 

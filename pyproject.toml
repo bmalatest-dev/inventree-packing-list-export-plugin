@@ -1,5 +1,3 @@
-# This file is used to package the ExportPackingList plugin.
-
 [build-system]
 requires = ["setuptools", "twine", "wheel"]
 build-backend = "setuptools.build_meta"
@@ -33,15 +31,3 @@ where = ["src"]
 
 [tool.setuptools.dynamic]
 version = {attr = "export_packing_list.PLUGIN_VERSION"}
-
-[tool.ruff]
-exclude = [
-    ".git",
-    "__pycache__",
-    "test.py",
-    "tests",
-    "venv",
-    "env",
-    ".venv",
-    ".env",
-]

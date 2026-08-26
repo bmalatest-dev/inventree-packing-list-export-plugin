@@ -1,75 +1,32 @@
-"""Helpers for selecting the Assembly Risk Build Order demand scope."""
+"""Assembly Risk scope helpers for Packing List exports."""
 
 SCOPE_CURRENT = "current"
-SCOPE_SELECTED = "selected"
+SCOPE_PROJECT = "project"
 SCOPE_ALL = "all"
 
 
-def normalize_selected_ids(values):
-    """Return sorted unique positive Build IDs from exporter option values."""
-    if values in (None, ""):
-        return ()
+def determine_scope(*, all_production=False, same_project=False):
+    """Resolve Boolean exporter options into one effective scope.
 
-    if isinstance(values, (str, bytes)):
-        values = [values]
-
-    ids = set()
-
-    for value in values:
-        # DRF fields may provide model-like objects or primitive values.
-        value = getattr(value, "pk", value)
-
-        try:
-            value = int(value)
-        except (TypeError, ValueError):
-            continue
-
-        if value > 0:
-            ids.add(value)
-
-    return tuple(sorted(ids))
-
-
-def included_build_ids_for_scope(current_build_id, scope, selected_ids=()):
-    """Translate Packing List export options into the Assembly Risk API scope.
-
-    Returns:
-        None:
-            All Production Build Orders (legacy global behavior).
-        tuple[int, ...]:
-            Explicit Build Order set.
-
-    The current Build Order is always included for explicit scopes.
+    Priority is intentionally:
+      1. All Production Builds
+      2. Same Project Code Builds
+      3. Current Build Only
     """
-    try:
-        current_build_id = int(current_build_id)
-    except (TypeError, ValueError):
-        current_build_id = 0
+    if all_production:
+        return SCOPE_ALL
 
-    scope = str(scope or SCOPE_CURRENT).strip().lower()
+    if same_project:
+        return SCOPE_PROJECT
 
-    if scope == SCOPE_ALL:
-        return None
-
-    ids = set()
-
-    if scope == SCOPE_SELECTED:
-        ids.update(normalize_selected_ids(selected_ids))
-
-    if current_build_id > 0:
-        ids.add(current_build_id)
-
-    return tuple(sorted(ids))
+    return SCOPE_CURRENT
 
 
 def scope_label(scope):
-    """Return the human-readable exporter scope label."""
-    scope = str(scope or SCOPE_CURRENT).strip().lower()
-
     if scope == SCOPE_ALL:
         return "All Production Builds"
 
-    if scope == SCOPE_SELECTED:
-        return "Selected Production Builds"
+    if scope == SCOPE_PROJECT:
+        return "Same Project Code Builds"
 
     return "Current Build Only"
