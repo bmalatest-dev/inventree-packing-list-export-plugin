@@ -1,0 +1,211 @@
+diff --git a/src/export_packing_list/core.py b/src/export_packing_list/core.py
+--- a/src/export_packing_list/core.py
++++ b/src/export_packing_list/core.py
+@@
+ from plugin.registry import registry
+ from rest_framework import serializers
+
+ from . import PLUGIN_VERSION
++from .scope import (
++    SCOPE_ALL,
++    SCOPE_CURRENT,
++    SCOPE_SELECTED,
++    included_build_ids_for_scope,
++    scope_label,
++)
+
+ class BuildOrderExporterOptionsSerializer(serializers.Serializer):
+     """Custom export options for the Build exporter plugin."""
+@@
+     export_extra_headers = serializers.BooleanField(
+         default=False,
+         label="Extra Data",
+         help_text="Include all data from standard allocation export in addition to packing list",
+     )
++
++    assembly_risk_scope = serializers.ChoiceField(
++        default=SCOPE_CURRENT,
++        label="Assembly Risk Scope",
++        help_text=(
++            "Choose which Production Build Orders contribute future component "
++            "demand to Assembly Risk. The current Build Order is always included."
++        ),
++        choices=[
++            (SCOPE_CURRENT, "Current Build Only"),
++            (SCOPE_SELECTED, "Selected Production Builds"),
++            (SCOPE_ALL, "All Production Builds"),
++        ],
++    )
++
++    assembly_risk_builds = serializers.MultipleChoiceField(
++        required=False,
++        allow_empty=True,
++        choices=[],
++        label="Related Production Builds",
++        help_text=(
++            "Used only when Assembly Risk Scope is 'Selected Production Builds'. "
++            "Select the other BOs which should share component demand with this "
++            "packing list. The current BO is added automatically."
++        ),
++    )
+@@
+ class ExportPackingList(InvenTreePlugin, DataExportMixin):
+@@
+     ExportOptionsSerializer = BuildOrderExporterOptionsSerializer
++
++    def get_export_options_serializer(self, **kwargs):
++        """Populate the related-build multi-select with current Production BOs."""
++        serializer = BuildOrderExporterOptionsSerializer(**kwargs)
++
++        try:
++            from build.models import Build
++            from build.status_codes import BuildStatus
++
++            status = getattr(BuildStatus.PRODUCTION, "value", BuildStatus.PRODUCTION)
++            if isinstance(status, (tuple, list)):
++                status = status[0]
++
++            builds = (
++                Build.objects.filter(status=int(status))
++                .select_related("part")
++                .order_by("reference")
++            )
++
++            choices = []
++            for build in builds:
++                part = getattr(build, "part", None)
++                part_name = (
++                    getattr(part, "IPN", None)
++                    or getattr(part, "name", None)
++                    or ""
++                )
++                label = str(build.reference)
++                if part_name:
++                    label += f" — {part_name}"
++                choices.append((str(build.pk), label))
++
++            serializer.fields["assembly_risk_builds"].choices = choices
++        except Exception:
++            # Export must remain usable if dynamic choice generation fails.
++            serializer.fields["assembly_risk_builds"].choices = []
++
++        return serializer
+@@
+     def update_headers(self, headers, context, **kwargs):
+@@
+     headers["assembly_risk"] = "Assembly Risk"
+     headers["assembly_risk_notes"] = "Assembly Risk Notes"
++    headers["assembly_risk_scope"] = "Assembly Risk Scope"
++    headers["assembly_risk_builds"] = "Assembly Risk Included Builds"
+
+     headers["assembly_risk_debug"] = "Assembly Risk Debug"
+@@
+     def export_data(
+         self, queryset, serializer_class, headers, context, output, **kwargs
+     ):
+@@
+         self.serializer_class = serializer_class
++
++        # Cache export-level Assembly Risk options once. These values are then
++        # applied consistently to every BuildItem row in this packing list.
++        self.assembly_risk_scope = context.get(
++            "assembly_risk_scope",
++            SCOPE_CURRENT,
++        )
++        self.assembly_risk_selected_build_ids = context.get(
++            "assembly_risk_builds",
++            [],
++        ) or []
+@@
+-    def _format_assembly_risk(result):
++    def _format_assembly_risk(result):
+         """Convert Assembly Risk service output into packing-list columns."""
+         if not result:
+-            return "", "", ""
++            return "", "", "", "", ""
+@@
+         debug_text = json.dumps(
+@@
+         )
+
+-        return label, message, debug_text
++        scope = result.get("scope") or {}
++        included_refs = scope.get("included_build_refs") or []
++
++        if scope.get("mode") == "all_production":
++            scope_text = "All Production Builds"
++        else:
++            scope_text = "Selected Production Builds"
++
++        return (
++            label,
++            message,
++            scope_text,
++            ", ".join(str(value) for value in included_refs),
++            debug_text,
++        )
+@@
+     def get_assembly_risk(self, build_item):
+@@
+         risk_plugin = registry.get_plugin("assembly-risk")
+
+         if risk_plugin is None:
+-            return "", "", ""
++            return "", "", "", "", ""
+@@
+         if not callable(risk_function):
+-            return "", "", ""
++            return "", "", "", "", ""
+@@
+         if not build_id or not stock_item_id:
+-            return "", "", ""
++            return "", "", "", "", ""
+
+-        result = risk_function(build_id, stock_item_id)
+-        return self._format_assembly_risk(result)
++        included_build_ids = included_build_ids_for_scope(
++            build_id,
++            getattr(self, "assembly_risk_scope", SCOPE_CURRENT),
++            getattr(self, "assembly_risk_selected_build_ids", ()),
++        )
++
++        result = risk_function(
++            build_id,
++            stock_item_id,
++            included_build_ids=included_build_ids,
++        )
++
++        formatted = list(self._format_assembly_risk(result))
++
++        # When current-only scope is used Assembly Risk correctly reports an
++        # explicit one-build scope as "selected_builds". Make the CSV wording
++        # match the user's exporter choice.
++        if formatted and getattr(self, "assembly_risk_scope", SCOPE_CURRENT) == SCOPE_CURRENT:
++            formatted[2] = scope_label(SCOPE_CURRENT)
++
++        return tuple(formatted)
+
+     except Exception:
+         # Assembly Risk must never prevent a packing list from exporting.
+-        return "", "", ""
++        return "", "", "", "", ""
+@@
+     row["assembly_risk"] = ""
+     row["assembly_risk_notes"] = ""
++    row["assembly_risk_scope"] = ""
++    row["assembly_risk_builds"] = ""
+     row["assembly_risk_debug"] = ""
+@@
+     (
+         assembly_risk,
+         assembly_risk_notes,
++        assembly_risk_scope,
++        assembly_risk_builds,
+         assembly_risk_debug,
+     ) = self.get_assembly_risk(build_item)
+
+     row["assembly_risk"] = assembly_risk
+     row["assembly_risk_notes"] = assembly_risk_notes
++    row["assembly_risk_scope"] = assembly_risk_scope
++    row["assembly_risk_builds"] = assembly_risk_builds
+     row["assembly_risk_debug"] = assembly_risk_debug
