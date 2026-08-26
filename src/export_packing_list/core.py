@@ -262,7 +262,7 @@ class ExportPackingList(InvenTreePlugin, DataExportMixin):
     def _format_build_label(build):
         """Return assembly-house-friendly Build label."""
         reference = str(getattr(build, "reference", "") or "").strip()
-        description = str(getattr(build, "description", "") or "").strip()
+        description = str(getattr(build, "title", "") or "").strip()
 
         if description and reference:
             return f"{description} ({reference})"
@@ -290,13 +290,13 @@ class ExportPackingList(InvenTreePlugin, DataExportMixin):
                     Build.objects.filter(
                         status=self._production_status_value(),
                         reference__in=included_refs,
-                    ).only("id", "reference", "description")
+                    ).only("id", "reference", "title")
                 )
             else:
                 builds = list(
                     Build.objects.filter(
                         pk__in=included_ids,
-                    ).only("id", "reference", "description")
+                    ).only("id", "reference", "title")
                 )
 
             by_reference = {
