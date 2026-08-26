@@ -1,4 +1,3 @@
-import json
 import re
 
 from plugin import InvenTreePlugin
@@ -17,11 +16,7 @@ from .scope import (
 
 
 class BuildOrderExporterOptionsSerializer(serializers.Serializer):
-    """Custom export options for the Build exporter plugin.
-
-    Boolean fields are used because this field type is confirmed to render
-    correctly in the current InvenTree export dialog.
-    """
+    """Custom export options for the Build exporter plugin."""
 
     export_extra_headers = serializers.BooleanField(
         default=False,
@@ -96,11 +91,13 @@ class ExportPackingList(InvenTreePlugin, DataExportMixin):
         headers["batch_code"] = "PV IPN"
         headers["box"] = "Box"
         headers["stock_item_packaging"] = "Condition/Packaging"
+
+        # Final Assembly Risk columns for normal assembly-house output.
         headers["assembly_risk"] = "Assembly Risk"
         headers["assembly_risk_notes"] = "Assembly Risk Notes"
         headers["assembly_risk_scope"] = "Assembly Risk Scope"
         headers["assembly_risk_builds"] = "Assembly Risk Included Builds"
-        headers["assembly_risk_debug"] = "Assembly Risk Debug"
+
         headers["notes"] = "Notes"
         headers["part_description"] = "Part Description"
 
@@ -225,26 +222,10 @@ class ExportPackingList(InvenTreePlugin, DataExportMixin):
             return int(value)
 
         except Exception:
-            # Compatibility fallback used by the other local custom plugins.
             return 20
 
     def _included_build_ids(self, current_build):
-        """Return Build IDs for the selected Assembly Risk scope.
-
-        None means all Production BOs.
-
-        For Same Parent Build:
-        - current BO is always included;
-        - all sibling BOs with the same parent are included if they are Production;
-        - the parent BO itself is also included if it is Production.
-
-        Including a Production parent is useful when the parent is a real assembly
-        build with its own BOM demand. If the parent is only an organizational
-        umbrella and has no component demand, it contributes nothing.
-
-        Existing stock allocations to BOs outside this scope remain unavailable,
-        because Assembly Risk handles physical allocations globally.
-        """
+        """Return Build IDs for the selected Assembly Risk scope."""
         scope = getattr(self, "assembly_risk_scope", SCOPE_CURRENT)
 
         if scope == SCOPE_ALL:
@@ -278,11 +259,8 @@ class ExportPackingList(InvenTreePlugin, DataExportMixin):
                 ).values_list("pk", flat=True)
             )
 
-            # Always include the BO being exported even if its status changes
-            # between opening the export dialog and running the export.
             ids.add(current_id)
 
-            # Include the common parent itself only if it is also Production.
             if Build.objects.filter(
                 pk=parent_id,
                 status=production_status,
@@ -296,9 +274,9 @@ class ExportPackingList(InvenTreePlugin, DataExportMixin):
 
     @staticmethod
     def _format_assembly_risk(result):
-        """Convert Assembly Risk service output into packing-list columns."""
+        """Convert Assembly Risk service output into final packing-list columns."""
         if not result:
-            return "", "", "", ""
+            return "", "", ""
 
         label = str(result.get("risk") or "").strip()
         message = str(result.get("message") or "").strip()
@@ -310,19 +288,10 @@ class ExportPackingList(InvenTreePlugin, DataExportMixin):
         scope = result.get("scope") or {}
         included_refs = scope.get("included_build_refs") or []
 
-        debug = result.get("debug") or {}
-        debug_text = json.dumps(
-            debug,
-            default=str,
-            sort_keys=True,
-            separators=(",", ":"),
-        )
-
         return (
             label,
             message,
             ", ".join(str(ref) for ref in included_refs),
-            debug_text,
         )
 
     def get_assembly_risk(self, build_item):
@@ -333,7 +302,7 @@ class ExportPackingList(InvenTreePlugin, DataExportMixin):
             risk_plugin = registry.get_plugin("assembly-risk")
 
             if risk_plugin is None:
-                return "", "", scope_label(selected_scope), "", ""
+                return "", "", scope_label(selected_scope), ""
 
             risk_function = getattr(
                 risk_plugin,
@@ -342,7 +311,7 @@ class ExportPackingList(InvenTreePlugin, DataExportMixin):
             )
 
             if not callable(risk_function):
-                return "", "", scope_label(selected_scope), "", ""
+                return "", "", scope_label(selected_scope), ""
 
             build_line = getattr(build_item, "build_line", None)
             build = getattr(build_line, "build", None)
@@ -350,7 +319,7 @@ class ExportPackingList(InvenTreePlugin, DataExportMixin):
             stock_item_id = getattr(build_item, "stock_item_id", None)
 
             if not build_id or not stock_item_id:
-                return "", "", scope_label(selected_scope), "", ""
+                return "", "", scope_label(selected_scope), ""
 
             included_build_ids = self._included_build_ids(build)
 
@@ -368,13 +337,10 @@ class ExportPackingList(InvenTreePlugin, DataExportMixin):
                         "Parent-scoped packing lists require Assembly Risk v0.5.5 or newer.",
                         scope_label(selected_scope),
                         "",
-                        "",
                     )
                 raise
 
-            label, message, included_refs, debug_text = self._format_assembly_risk(
-                result
-            )
+            label, message, included_refs = self._format_assembly_risk(result)
 
             display_scope = scope_label(selected_scope)
 
@@ -390,7 +356,6 @@ class ExportPackingList(InvenTreePlugin, DataExportMixin):
                 message,
                 display_scope,
                 included_refs,
-                debug_text,
             )
 
         except Exception as exc:
@@ -398,7 +363,6 @@ class ExportPackingList(InvenTreePlugin, DataExportMixin):
                 "ERROR: Assembly Risk unavailable",
                 str(exc),
                 scope_label(selected_scope),
-                "",
                 "",
             )
 
@@ -409,7 +373,6 @@ class ExportPackingList(InvenTreePlugin, DataExportMixin):
         row["assembly_risk_notes"] = ""
         row["assembly_risk_scope"] = ""
         row["assembly_risk_builds"] = ""
-        row["assembly_risk_debug"] = ""
 
         try:
             stock_item = build_item.stock_item
@@ -455,14 +418,12 @@ class ExportPackingList(InvenTreePlugin, DataExportMixin):
                 assembly_risk_notes,
                 assembly_risk_scope,
                 assembly_risk_builds,
-                assembly_risk_debug,
             ) = self.get_assembly_risk(build_item)
 
             row["assembly_risk"] = assembly_risk
             row["assembly_risk_notes"] = assembly_risk_notes
             row["assembly_risk_scope"] = assembly_risk_scope
             row["assembly_risk_builds"] = assembly_risk_builds
-            row["assembly_risk_debug"] = assembly_risk_debug
 
             if price and hasattr(price, "amount"):
                 unit_price = price.amount
