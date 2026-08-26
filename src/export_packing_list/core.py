@@ -73,7 +73,6 @@ class ExportPackingList(InvenTreePlugin, DataExportMixin):
         return ["csv", "xlsx"]
 
     def update_headers(self, headers, context, **kwargs):
-        """Update headers for the packing list export."""
         export_extra_headers = context.get("export_extra_headers", True)
 
         if not export_extra_headers:
@@ -91,20 +90,17 @@ class ExportPackingList(InvenTreePlugin, DataExportMixin):
         headers["batch_code"] = "PV IPN"
         headers["box"] = "Box"
         headers["stock_item_packaging"] = "Condition/Packaging"
-
-        # Final Assembly Risk columns for normal assembly-house output.
         headers["assembly_risk"] = "Assembly Risk"
         headers["assembly_risk_notes"] = "Assembly Risk Notes"
         headers["assembly_risk_scope"] = "Assembly Risk Scope"
         headers["assembly_risk_builds"] = "Assembly Risk Included Builds"
-
         headers["notes"] = "Notes"
         headers["part_description"] = "Part Description"
 
         return headers
 
     def prefetch_queryset(self, queryset):
-        queryset = queryset.prefetch_related(
+        return queryset.prefetch_related(
             "build_line__build",
             "build_line__build__parent",
             "build_line__bom_item",
@@ -115,8 +111,6 @@ class ExportPackingList(InvenTreePlugin, DataExportMixin):
             "stock_item__supplier_part",
             "stock_item__location",
         )
-
-        return queryset
 
     def export_data(
         self, queryset, serializer_class, headers, context, output, **kwargs
@@ -129,14 +123,12 @@ class ExportPackingList(InvenTreePlugin, DataExportMixin):
         )
 
         queryset = self.prefetch_queryset(queryset)
-
         self.build_data = []
 
         for build_item in queryset:
             self.process_build_row(build_item, **kwargs)
 
         self.build_data.sort(key=self._get_sort_key)
-
         return self.build_data
 
     def get_parameter_value(self, build_item, category):
@@ -196,11 +188,7 @@ class ExportPackingList(InvenTreePlugin, DataExportMixin):
         part_name = (row.get("part_name") or "").lower()
         parameter_val = row.get("parameter_value") or 0.0
 
-        if pf in ("true", "True"):
-            pf = 0
-        else:
-            pf = 1
-
+        pf = 0 if pf in ("true", "True") else 1
         is_passive_component = parent_cat == "passives"
 
         if is_passive_component:
@@ -210,7 +198,6 @@ class ExportPackingList(InvenTreePlugin, DataExportMixin):
         return (loc, pf, 1, "", "", 0.0, part_name)
 
     def _production_status_value(self):
-        """Return the current InvenTree Production Build status value."""
         try:
             from build.status_codes import BuildStatus
 
@@ -225,7 +212,6 @@ class ExportPackingList(InvenTreePlugin, DataExportMixin):
             return 20
 
     def _included_build_ids(self, current_build):
-        """Return Build IDs for the selected Assembly Risk scope."""
         scope = getattr(self, "assembly_risk_scope", SCOPE_CURRENT)
 
         if scope == SCOPE_ALL:
@@ -273,8 +259,63 @@ class ExportPackingList(InvenTreePlugin, DataExportMixin):
             return (current_id,)
 
     @staticmethod
-    def _format_assembly_risk(result):
-        """Convert Assembly Risk service output into final packing-list columns."""
+    def _format_build_label(build):
+        """Return assembly-house-friendly Build label."""
+        reference = str(getattr(build, "reference", "") or "").strip()
+        description = str(getattr(build, "description", "") or "").strip()
+
+        if description and reference:
+            return f"{description} ({reference})"
+
+        return description or reference
+
+    def _included_build_labels(self, result):
+        """Convert Assembly Risk scope metadata into descriptive Build labels.
+
+        Preferred output:
+            Receiver PCB Assembly (BO-0001)
+
+        Falls back to the BO reference if the description is blank or if a Build
+        record cannot be resolved.
+        """
+        scope = result.get("scope") or {}
+        included_ids = scope.get("included_build_ids")
+        included_refs = scope.get("included_build_refs") or []
+
+        try:
+            from build.models import Build
+
+            if included_ids is None:
+                builds = list(
+                    Build.objects.filter(
+                        status=self._production_status_value(),
+                        reference__in=included_refs,
+                    ).only("id", "reference", "description")
+                )
+            else:
+                builds = list(
+                    Build.objects.filter(
+                        pk__in=included_ids,
+                    ).only("id", "reference", "description")
+                )
+
+            by_reference = {
+                str(build.reference): self._format_build_label(build)
+                for build in builds
+            }
+
+            # Preserve Assembly Risk's deterministic reference order.
+            labels = [
+                by_reference.get(str(ref), str(ref))
+                for ref in included_refs
+            ]
+
+            return ", ".join(label for label in labels if label)
+
+        except Exception:
+            return ", ".join(str(ref) for ref in included_refs)
+
+    def _format_assembly_risk(self, result):
         if not result:
             return "", "", ""
 
@@ -285,17 +326,13 @@ class ExportPackingList(InvenTreePlugin, DataExportMixin):
         if label and severity and severity not in ("OK", "NORMAL"):
             label = f"{severity}: {label}"
 
-        scope = result.get("scope") or {}
-        included_refs = scope.get("included_build_refs") or []
-
         return (
             label,
             message,
-            ", ".join(str(ref) for ref in included_refs),
+            self._included_build_labels(result),
         )
 
     def get_assembly_risk(self, build_item):
-        """Return Assembly Risk for this BO / StockItem pair."""
         selected_scope = getattr(self, "assembly_risk_scope", SCOPE_CURRENT)
 
         try:
@@ -340,7 +377,7 @@ class ExportPackingList(InvenTreePlugin, DataExportMixin):
                     )
                 raise
 
-            label, message, included_refs = self._format_assembly_risk(result)
+            label, message, included_builds = self._format_assembly_risk(result)
 
             display_scope = scope_label(selected_scope)
 
@@ -355,7 +392,7 @@ class ExportPackingList(InvenTreePlugin, DataExportMixin):
                 label,
                 message,
                 display_scope,
-                included_refs,
+                included_builds,
             )
 
         except Exception as exc:
@@ -389,7 +426,6 @@ class ExportPackingList(InvenTreePlugin, DataExportMixin):
             )
 
             bom_part_name = build_item.bom_item.sub_part.name.removesuffix("-PV")
-
             req_quantity = build_item.build.quantity * build_item.bom_item.quantity
 
             row["required_quantity"] = req_quantity
