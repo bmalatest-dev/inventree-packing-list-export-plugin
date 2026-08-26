@@ -1,43 +1,45 @@
-# Packing List Export v0.2.0 - Assembly Risk Integration
+# Packing List v0.2.1 replacement files
 
-This update keeps the existing Packing List export behavior and adds a thin integration to the active Assembly Risk plugin.
+These files are full replacements based on the current `src/` package layout.
 
-## New packing-list columns
-
-- `Assembly Risk`
-- `Assembly Risk Notes`
-
-For each exported `BuildItem`, the exporter asks the active `assembly-risk` plugin:
-
-```python
-assembly_risk_for_stock_item(build_id, stock_item_id)
-```
-
-The Packing List plugin does **not** reproduce Assembly Risk calculations. The Production Demand Snapshot remains owned by the Assembly Risk plugin.
-
-## Failure behavior
-
-If the Assembly Risk plugin is:
-- not installed,
-- disabled,
-- older than the version exposing `assembly_risk_for_stock_item`, or
-- temporarily throws an exception,
-
-the packing list still exports normally. The two Assembly Risk columns are left blank.
-
-## Required Assembly Risk version
-
-Use the updated Assembly Risk plugin version which exposes:
-
-```python
-assembly_risk_for_stock_item(build_id, stock_item_id)
-```
-
-The Per Vices v0.5.0 Assembly Risk update provides this method.
-
-## Files to replace on GitHub
+Replace / add:
 
 - `src/export_packing_list/core.py`
 - `src/export_packing_list/__init__.py`
+- `src/export_packing_list/scope.py`
+- `pyproject.toml`
 
-No `pyproject.toml` dependency is required because the integration uses InvenTree's active plugin registry rather than importing the Assembly Risk Python package directly.
+Important changes:
+
+- Version: 0.2.1
+- Author: Per Vices Corporation
+- Export form fields:
+  - Assembly Risk Scope
+  - Related Production Builds
+- Scope choices:
+  - Current Build Only
+  - Selected Production Builds
+  - All Production Builds
+- Related builds are populated directly in the serializer `__init__`.
+- The current BO is automatically included in explicit scopes.
+- Two CSV audit columns are added:
+  - Assembly Risk Scope
+  - Assembly Risk Included Builds
+- Requires Assembly Risk v0.5.5+ for scoped calls.
+
+After committing to GitHub, uninstall / reinstall the plugin on the local
+InvenTree instance and verify:
+
+    docker exec inventree-test sh -lc \
+      'python -m pip show inventree-export-packing-list'
+
+Expected version: 0.2.1
+
+Then verify installed source:
+
+    docker exec inventree-test sh -lc \
+      'grep -nE "AUTHOR|assembly_risk_scope|assembly_risk_builds" \
+      /usr/local/lib/python3.14/site-packages/export_packing_list/core.py'
+
+The Export Packing List dialog should show the new fields before you generate
+the file.

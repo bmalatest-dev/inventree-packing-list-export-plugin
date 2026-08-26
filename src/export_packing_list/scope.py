@@ -1,5 +1,4 @@
-"""Packing-list Assembly Risk scope helpers."""
-from __future__ import annotations
+"""Helpers for selecting the Assembly Risk Build Order demand scope."""
 
 SCOPE_CURRENT = "current"
 SCOPE_SELECTED = "selected"
@@ -7,18 +6,17 @@ SCOPE_ALL = "all"
 
 
 def normalize_selected_ids(values):
-    """Convert export-option values to a sorted unique tuple of positive IDs."""
+    """Return sorted unique positive Build IDs from exporter option values."""
     if values in (None, ""):
         return ()
 
     if isinstance(values, (str, bytes)):
         values = [values]
 
-    result = set()
+    ids = set()
 
     for value in values:
-        # PrimaryKeyRelatedField may pass model instances; MultipleChoiceField
-        # passes strings / integers.
+        # DRF fields may provide model-like objects or primitive values.
         value = getattr(value, "pk", value)
 
         try:
@@ -27,17 +25,21 @@ def normalize_selected_ids(values):
             continue
 
         if value > 0:
-            result.add(value)
+            ids.add(value)
 
-    return tuple(sorted(result))
+    return tuple(sorted(ids))
 
 
 def included_build_ids_for_scope(current_build_id, scope, selected_ids=()):
-    """Translate exporter options into the Assembly Risk API argument.
+    """Translate Packing List export options into the Assembly Risk API scope.
 
     Returns:
-        None: all Production BOs
-        tuple[int, ...]: explicit BO set
+        None:
+            All Production Build Orders (legacy global behavior).
+        tuple[int, ...]:
+            Explicit Build Order set.
+
+    The current Build Order is always included for explicit scopes.
     """
     try:
         current_build_id = int(current_build_id)
@@ -49,21 +51,25 @@ def included_build_ids_for_scope(current_build_id, scope, selected_ids=()):
     if scope == SCOPE_ALL:
         return None
 
-    if scope == SCOPE_SELECTED:
-        ids = set(normalize_selected_ids(selected_ids))
-        if current_build_id > 0:
-            ids.add(current_build_id)
-        return tuple(sorted(ids))
+    ids = set()
 
-    # Safe default: current BO only.
-    return (current_build_id,) if current_build_id > 0 else ()
+    if scope == SCOPE_SELECTED:
+        ids.update(normalize_selected_ids(selected_ids))
+
+    if current_build_id > 0:
+        ids.add(current_build_id)
+
+    return tuple(sorted(ids))
 
 
 def scope_label(scope):
+    """Return the human-readable exporter scope label."""
     scope = str(scope or SCOPE_CURRENT).strip().lower()
 
     if scope == SCOPE_ALL:
         return "All Production Builds"
+
     if scope == SCOPE_SELECTED:
         return "Selected Production Builds"
+
     return "Current Build Only"
