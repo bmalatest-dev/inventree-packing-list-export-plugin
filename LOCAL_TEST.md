@@ -1,13 +1,13 @@
-# Update / local test
+# Local install / test
 
-Replace in GitHub:
+Replace these files in GitHub:
 
 - src/export_packing_list/core.py
 - src/export_packing_list/__init__.py
 - src/export_packing_list/scope.py
 - pyproject.toml
 
-Then commit and reinstall locally using:
+Install with:
 
 Package Name:
 inventree-export-packing-list
@@ -18,24 +18,22 @@ git+https://github.com/bmalatest-dev/inventree-packing-list-export-plugin
 Version:
 leave blank
 
-After reinstall / container restart verify:
+Expected package version:
+0.2.3
 
-docker exec inventree-test sh -lc \
-'python -m pip show inventree-export-packing-list'
+Test setup:
+
+1. Create / use one Parent Build.
+2. Assign two child BOs to that same Parent Build.
+3. Set both child BOs to Production.
+4. Leave a third child Pending if desired.
+
+Export one Production child with:
+
+Assembly Risk - Same Parent Build = ON
 
 Expected:
-Version: 0.2.2
+`Assembly Risk Included Builds` contains the exported BO and the other
+Production sibling. The Pending sibling is excluded.
 
-Then open a Build Order -> Allocated Stock -> Export Packing List.
-
-Expected controls:
-- Extra Data
-- Assembly Risk - Same Project Code Builds
-- Assembly Risk - All Production Builds
-
-Test:
-1. Both OFF -> Current Build Only.
-2. Set the current BO and a second Production BO to the same Project Code.
-3. Enable Same Project Code Builds -> both BO references should appear in
-   Assembly Risk Included Builds.
-4. Enable All Production Builds -> all eligible Production BOs contribute demand.
+If the parent itself is Production, it is also included.

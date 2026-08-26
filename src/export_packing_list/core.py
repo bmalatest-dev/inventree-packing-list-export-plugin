@@ -10,7 +10,7 @@ from . import PLUGIN_VERSION
 from .scope import (
     SCOPE_ALL,
     SCOPE_CURRENT,
-    SCOPE_PROJECT,
+    SCOPE_PARENT,
     determine_scope,
     scope_label,
 )
@@ -19,8 +19,8 @@ from .scope import (
 class BuildOrderExporterOptionsSerializer(serializers.Serializer):
     """Custom export options for the Build exporter plugin.
 
-    Only Boolean fields are used here because this is the field type confirmed
-    to render correctly in the current InvenTree export dialog.
+    Boolean fields are used because this field type is confirmed to render
+    correctly in the current InvenTree export dialog.
     """
 
     export_extra_headers = serializers.BooleanField(
@@ -29,13 +29,14 @@ class BuildOrderExporterOptionsSerializer(serializers.Serializer):
         help_text="Include all data from standard allocation export in addition to packing list",
     )
 
-    export_same_project_builds = serializers.BooleanField(
+    export_same_parent_builds = serializers.BooleanField(
         default=False,
-        label="Assembly Risk - Same Project Code Builds",
+        label="Assembly Risk - Same Parent Build",
         help_text=(
             "Calculate Assembly Risk using the current Build Order plus all other "
-            "Production Build Orders with the same Project Code. If the current "
-            "Build Order has no Project Code, only the current Build Order is used."
+            "Production Build Orders which share the same Parent Build. "
+            "If the current Build Order has no Parent Build, only the current "
+            "Build Order is used."
         ),
     )
 
@@ -44,7 +45,7 @@ class BuildOrderExporterOptionsSerializer(serializers.Serializer):
         label="Assembly Risk - All Production Builds",
         help_text=(
             "Calculate Assembly Risk against every Production Build Order. "
-            "This overrides the Same Project Code Builds option."
+            "This overrides the Same Parent Build option."
         ),
     )
 
@@ -108,6 +109,7 @@ class ExportPackingList(InvenTreePlugin, DataExportMixin):
     def prefetch_queryset(self, queryset):
         queryset = queryset.prefetch_related(
             "build_line__build",
+            "build_line__build__parent",
             "build_line__bom_item",
             "stock_item",
             "stock_item__part",
@@ -126,7 +128,7 @@ class ExportPackingList(InvenTreePlugin, DataExportMixin):
 
         self.assembly_risk_scope = determine_scope(
             all_production=context.get("export_all_production_builds", False),
-            same_project=context.get("export_same_project_builds", False),
+            same_parent=context.get("export_same_parent_builds", False),
         )
 
         queryset = self.prefetch_queryset(queryset)
@@ -223,18 +225,25 @@ class ExportPackingList(InvenTreePlugin, DataExportMixin):
             return int(value)
 
         except Exception:
-            # Compatibility fallback used by other local plugins.
+            # Compatibility fallback used by the other local custom plugins.
             return 20
 
     def _included_build_ids(self, current_build):
-        """Return explicit Build IDs for the selected packing-list risk scope.
+        """Return Build IDs for the selected Assembly Risk scope.
 
-        None means all Production BOs and is passed straight through to
-        Assembly Risk v0.5.5.
+        None means all Production BOs.
 
-        Existing allocations to BOs outside the returned demand scope still
-        remain unavailable because Assembly Risk handles physical allocations
-        globally.
+        For Same Parent Build:
+        - current BO is always included;
+        - all sibling BOs with the same parent are included if they are Production;
+        - the parent BO itself is also included if it is Production.
+
+        Including a Production parent is useful when the parent is a real assembly
+        build with its own BOM demand. If the parent is only an organizational
+        umbrella and has no component demand, it contributes nothing.
+
+        Existing stock allocations to BOs outside this scope remain unavailable,
+        because Assembly Risk handles physical allocations globally.
         """
         scope = getattr(self, "assembly_risk_scope", SCOPE_CURRENT)
 
@@ -246,31 +255,44 @@ class ExportPackingList(InvenTreePlugin, DataExportMixin):
         if not current_id:
             return ()
 
-        if scope != SCOPE_PROJECT:
-            return (int(current_id),)
+        current_id = int(current_id)
 
-        project_code_id = getattr(current_build, "project_code_id", None)
+        if scope != SCOPE_PARENT:
+            return (current_id,)
 
-        # A project-group export without a Project Code safely falls back to
-        # the current BO rather than silently including unrelated Production BOs.
-        if not project_code_id:
-            return (int(current_id),)
+        parent_id = getattr(current_build, "parent_id", None)
+
+        if not parent_id:
+            return (current_id,)
 
         try:
             from build.models import Build
 
-            ids = list(
-                Build.objects.filter(
-                    status=self._production_status_value(),
-                    project_code_id=project_code_id,
+            production_status = self._production_status_value()
+
+            ids = set(
+                int(value)
+                for value in Build.objects.filter(
+                    status=production_status,
+                    parent_id=parent_id,
                 ).values_list("pk", flat=True)
             )
 
-            ids.append(int(current_id))
-            return tuple(sorted(set(int(value) for value in ids)))
+            # Always include the BO being exported even if its status changes
+            # between opening the export dialog and running the export.
+            ids.add(current_id)
+
+            # Include the common parent itself only if it is also Production.
+            if Build.objects.filter(
+                pk=parent_id,
+                status=production_status,
+            ).exists():
+                ids.add(int(parent_id))
+
+            return tuple(sorted(ids))
 
         except Exception:
-            return (int(current_id),)
+            return (current_id,)
 
     @staticmethod
     def _format_assembly_risk(result):
@@ -311,13 +333,7 @@ class ExportPackingList(InvenTreePlugin, DataExportMixin):
             risk_plugin = registry.get_plugin("assembly-risk")
 
             if risk_plugin is None:
-                return (
-                    "",
-                    "",
-                    scope_label(selected_scope),
-                    "",
-                    "",
-                )
+                return "", "", scope_label(selected_scope), "", ""
 
             risk_function = getattr(
                 risk_plugin,
@@ -326,13 +342,7 @@ class ExportPackingList(InvenTreePlugin, DataExportMixin):
             )
 
             if not callable(risk_function):
-                return (
-                    "",
-                    "",
-                    scope_label(selected_scope),
-                    "",
-                    "",
-                )
+                return "", "", scope_label(selected_scope), "", ""
 
             build_line = getattr(build_item, "build_line", None)
             build = getattr(build_line, "build", None)
@@ -340,13 +350,7 @@ class ExportPackingList(InvenTreePlugin, DataExportMixin):
             stock_item_id = getattr(build_item, "stock_item_id", None)
 
             if not build_id or not stock_item_id:
-                return (
-                    "",
-                    "",
-                    scope_label(selected_scope),
-                    "",
-                    "",
-                )
+                return "", "", scope_label(selected_scope), "", ""
 
             included_build_ids = self._included_build_ids(build)
 
@@ -361,7 +365,7 @@ class ExportPackingList(InvenTreePlugin, DataExportMixin):
                 if "included_build_ids" in str(exc):
                     return (
                         "ERROR: Assembly Risk API too old",
-                        "Project-scoped packing lists require Assembly Risk v0.5.5 or newer.",
+                        "Parent-scoped packing lists require Assembly Risk v0.5.5 or newer.",
                         scope_label(selected_scope),
                         "",
                         "",
@@ -372,15 +376,14 @@ class ExportPackingList(InvenTreePlugin, DataExportMixin):
                 result
             )
 
-            # Make a missing Project Code explicit in the output.
             display_scope = scope_label(selected_scope)
 
             if (
-                selected_scope == SCOPE_PROJECT
+                selected_scope == SCOPE_PARENT
                 and build is not None
-                and not getattr(build, "project_code_id", None)
+                and not getattr(build, "parent_id", None)
             ):
-                display_scope += " (No Project Code - Current Build Only)"
+                display_scope += " (No Parent Build - Current Build Only)"
 
             return (
                 label,
