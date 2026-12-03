@@ -82,6 +82,7 @@ class ExportPackingList(InvenTreePlugin, DataExportMixin):
         headers["part_name"] = "BOM MPN"
         headers["parameter_value"] = "Value"
         headers["PF"] = "Press Fit"
+        headers["kitting_notes"] = "Kitting Notes"
         headers["stock_location"] = "Location"
         headers["part_category"] = "Category"
         headers["stock_item_quantity"] = "Available Qty"
@@ -95,7 +96,6 @@ class ExportPackingList(InvenTreePlugin, DataExportMixin):
         headers["assembly_risk_builds"] = "Assembly Risk Included Builds"
         headers["notes"] = "Notes"
         headers["part_description"] = "Part Description"
-        headers["kitting_notes"] = "Kitting Notes"
 
         return headers
 
