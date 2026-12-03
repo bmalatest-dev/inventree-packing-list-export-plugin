@@ -1,8 +1,7 @@
 import re
 
-from plugin import InvenTreePlugin
+from plugin import InvenTreePlugin, registry
 from plugin.mixins import DataExportMixin
-from plugin.registry import registry
 from rest_framework import serializers
 
 from . import PLUGIN_VERSION
