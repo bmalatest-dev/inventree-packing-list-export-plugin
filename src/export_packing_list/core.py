@@ -95,6 +95,7 @@ class ExportPackingList(InvenTreePlugin, DataExportMixin):
         headers["assembly_risk_builds"] = "Assembly Risk Included Builds"
         headers["notes"] = "Notes"
         headers["part_description"] = "Part Description"
+        headers["kitting_notes"] = "Kitting Notes"
 
         return headers
 
@@ -134,7 +135,7 @@ class ExportPackingList(InvenTreePlugin, DataExportMixin):
         part = build_item.stock_item.part
 
         if not part:
-            return "", ""
+            return "", "", ""
 
         part_data = part.report_context()
         parameters = part_data["parameters"]
@@ -152,7 +153,7 @@ class ExportPackingList(InvenTreePlugin, DataExportMixin):
         if "Press Fit" in parameters:
             is_pf = parameters["Press Fit"]
 
-        return value_str, is_pf
+        return value_str, is_pf, parameters.get("Kitting Notes") or ""
 
     def _parse_numeric_value(self, val_str: str) -> float:
         if not val_str:
@@ -409,6 +410,7 @@ class ExportPackingList(InvenTreePlugin, DataExportMixin):
         row["assembly_risk_notes"] = ""
         row["assembly_risk_scope"] = ""
         row["assembly_risk_builds"] = ""
+        row["kitting_notes"] = ""
 
         try:
             stock_item = build_item.stock_item
@@ -419,7 +421,7 @@ class ExportPackingList(InvenTreePlugin, DataExportMixin):
                 category.parent.name if category and category.parent else ""
             )
 
-            parameter_value, press_fit_status = self.get_parameter_value(
+            parameter_value, press_fit_status, kitting_notes = self.get_parameter_value(
                 build_item,
                 category_name,
             )
@@ -437,6 +439,7 @@ class ExportPackingList(InvenTreePlugin, DataExportMixin):
             row["part_name"] = bom_part_name
             row["parameter_value"] = parameter_value
             row["PF"] = press_fit_status
+            row["kitting_notes"] = kitting_notes
             row["stock_location"] = (
                 stock_item.location.name if stock_item and stock_item.location else ""
             )
